@@ -1,0 +1,746 @@
+---
+title: "Treatment Effects and Clinical Risk Factors in Hospitalized Patients With Acute Kidney Injury"
+author: "Bernard Sefah"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: false
+    number_sections: true
+    latex_engine: xelatex
+geometry: margin=0.8in
+fontsize: 10pt
+linestretch: 1.05
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{titlesec}
+  - \titlespacing*{\section}{0pt}{1.0ex}{0.5ex}
+  - \titlespacing*{\subsection}{0pt}{0.8ex}{0.3ex}
+bibliography: reference.bib
+nocite: '@*'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, warning = FALSE,
+  fig.align = "center", fig.width = 6.5, fig.height = 3.8,
+  out.width = "88%", fig.pos = "H"
+)
+options(scipen = 999)
+set.seed(532)
+
+required_packages <- c(
+  "tidyverse", "brms", "posterior", "bayesplot", "loo",
+  "knitr", "kableExtra", "scales"
+)
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages) > 0) {
+  stop("Install these packages before knitting: ",
+       paste(missing_packages, collapse = ", "))
+}
+invisible(lapply(required_packages, library, character.only = TRUE))
+```
+
+# Introduction
+
+Acute kidney injury (AKI) is a serious complication among hospitalized patients and may lead to worsening kidney function, dialysis, or death (@coca2009long). The KAT-AKI randomized clinical trial evaluated individualized kidney action team recommendations intended to support clinical management (@aklilu2024). The trial involved seven hospitals, where a study physician and pharmacist reviewed patient records and developed recommendations covering diagnostic testing, fluid management, potassium, acid-base balance, and medications. Patients were randomized to intervention or usual care, with recommendations delivered only to the intervention group.
+
+The trial's primary outcome was a composite of AKI progression, dialysis, or death within 14 days while hospitalized. Outcomes were determined through medical record review by personnel blinded to treatment assignment; patients discharged without an event were censored at discharge (@aklilu2024).
+
+Although the overall effect of an intervention is important, its benefits may differ among patients with different baseline kidney health. This report examines whether randomized assignment to the KAT intervention, compared with usual care, is associated with the 14-day composite outcome. It focuses on possible treatment-effect differences by pre-existing chronic kidney disease (CKD) and baseline serum creatinine. The central question: **Does the effect of intervention assignment on the 14-day composite outcome differ according to CKD status or baseline serum creatinine?**
+
+# Data and Study Population
+
+This analysis uses the limited KAT-AKI dataset from the randomized clinical trial (@aklilu2024). The original trial enrolled 4,003 hospitalized patients identified through an electronic alert system using KDIGO criteria for AKI. The analytic dataset includes 4,003 patients from six hospitals.
+
+The primary outcome is binary: 1 indicates AKI progression, dialysis, or death within 14 days; 0 indicates none of these events. The exposure is randomized assignment, coded 1 for the KAT intervention and 0 for usual care. CKD and baseline serum creatinine are the two prespecified effect modifiers. Models adjust for age, age over 90 years, sex, congestive heart failure, diabetes, hypertension, cirrhosis, and hospital. Baseline creatinine is standardized before modeling.
+
+The sample included 2,004 usual-care participants (50.1%) and 1,999 intervention participants (49.9%). Mean age was 69.07 years (SD 15.31), 46.8% were female, and 41.6% had CKD. Mean baseline creatinine was 1.31 mg/dL (SD 0.61). Overall, 764 participants (19.1%) experienced the composite outcome.
+
+```{r data-import}
+data_file <- "KAT-AKI_limited_dataset.04-23-26.csv"
+if (!file.exists(data_file)) {
+  stop(
+    "The data file '", data_file,
+    "' was not found. Put it in the same folder as this R Markdown file."
+  )
+}
+
+kat_aki <- readr::read_csv(data_file, show_col_types = FALSE)
+
+# The supplied CSV names the age field `age_int`; the data dictionary calls
+# the same measure `age`. Accept either name and standardize it to `age`.
+if (!"age" %in% names(kat_aki)) {
+  if ("age_int" %in% names(kat_aki)) {
+    kat_aki <- dplyr::rename(kat_aki, age = age_int)
+  } else {
+    stop("The dataset must contain either an `age` or `age_int` column.")
+  }
+}
+
+stopifnot(nrow(kat_aki) == 4003)
+```
+
+```{r descriptive-table}
+dat <- kat_aki %>%
+  mutate(
+    primary_outcome = as.integer(primary_outcome),
+    randomization = as.integer(randomization),
+    ckd_pmhx = as.integer(ckd_pmhx),
+    age = as.numeric(age),
+    age_over_90 = as.integer(age_over_90),
+    baseline_creat = as.numeric(baseline_creat),
+    femalesex = as.integer(femalesex),
+    chf_pmhx = as.integer(chf_pmhx),
+    dm_pmhx = as.integer(dm_pmhx),
+    htn_pmhx = as.integer(htn_pmhx),
+    cirrhosis_pmhx = as.integer(cirrhosis_pmhx),
+    hospital = relevel(factor(hospital), ref = "1")
+  )
+
+desc <- tibble(
+  Characteristic = c(
+    "Number of participants",
+    "Age, mean (SD), years",
+    "Female, n (%)",
+    "Pre-existing CKD, n (%)",
+    "Baseline creatinine, mean (SD), mg/dL",
+    "Usual care, n (%)",
+    "Intervention, n (%)",
+    "Composite outcome, n (%)"
+  ),
+  Value = c(
+    nrow(dat),
+    sprintf("%.2f (%.2f)", mean(dat$age), sd(dat$age)),
+    sprintf("%d (%.1f%%)", sum(dat$femalesex == 1),
+            100 * mean(dat$femalesex == 1)),
+    sprintf("%d (%.1f%%)", sum(dat$ckd_pmhx == 1),
+            100 * mean(dat$ckd_pmhx == 1)),
+    sprintf("%.2f (%.2f)", mean(dat$baseline_creat),
+            sd(dat$baseline_creat)),
+    sprintf("%d (%.1f%%)", sum(dat$randomization == 0),
+            100 * mean(dat$randomization == 0)),
+    sprintf("%d (%.1f%%)", sum(dat$randomization == 1),
+            100 * mean(dat$randomization == 1)),
+    sprintf("%d (%.1f%%)", sum(dat$primary_outcome == 1),
+            100 * mean(dat$primary_outcome == 1))
+  )
+)
+
+knitr::kable(desc, booktabs = TRUE, caption = "Characteristics of the analytic sample")
+```
+
+# Methods
+
+Because the primary outcome was binary, Bayesian logistic regression was used. For participant \(i\), the outcome \(Y_i\) was modeled using a Bernoulli likelihood:
+
+\[
+Y_i \mid \pi_i \sim \operatorname{Bernoulli}(\pi_i),
+\qquad
+\operatorname{logit}(\pi_i)=\eta_i.
+\]
+
+Two models were fitted. Model 1 included a common treatment effect, whereas Model 2 additionally included treatment-by-CKD and treatment-by-baseline-creatinine interactions. Both models adjusted for the same baseline characteristics and included hospital as a fixed effect, with Hospital 1 as the reference category.
+
+For Model 2, the linear predictor was:
+
+\[
+\begin{aligned}
+\eta_i =\;& \beta_0+\beta_1T_i+\beta_2CKD_i+\beta_3CreatZ_i\\
+&+\beta_4(T_i\times CKD_i)+\beta_5(T_i\times CreatZ_i)\\
+&+\boldsymbol{X}_i^\top\boldsymbol{\gamma}+\alpha_{h[i]},
+\end{aligned}
+\]
+
+where \(T_i\) denotes randomized assignment (1 = intervention, 0 = usual care), \(CKD_i\) indicates pre-existing chronic kidney disease, and \(CreatZ_i\) is standardized baseline serum creatinine. The vector \(\boldsymbol{X}_i\) contains age (centered and expressed in 10-year units), an indicator for age over 90 years, sex, congestive heart failure, diabetes, hypertension, and cirrhosis. The term \(\alpha_{h[i]}\) represents the fixed effect for the hospital where participant \(i\) received care.
+
+The joint likelihood for the \(n\) participants was:
+
+\[
+p(\boldsymbol{Y}\mid\boldsymbol{\beta},\boldsymbol{\gamma},
+\boldsymbol{\alpha})
+=
+\prod_{i=1}^{n}
+\pi_i^{Y_i}(1-\pi_i)^{1-Y_i}.
+\]
+
+The intercept was assigned a normal prior, \(\beta_0\sim N(0,1.5^2)\). All other population-level regression coefficients, including the treatment interactions and hospital coefficients, were assigned independent \(N(0,1^2)\) priors. These regularizing priors were used to reduce the influence of extreme coefficient estimates in a logistic regression model with multiple predictors and interactions. The resulting posterior distribution was proportional to the joint likelihood multiplied by the prior distributions:
+
+\[
+p(\boldsymbol{\theta}\mid\boldsymbol{Y})
+\propto
+p(\boldsymbol{Y}\mid\boldsymbol{\theta})
+p(\boldsymbol{\theta}),
+\]
+
+where \(\boldsymbol{\theta}\) represents all model parameters. A prior sensitivity analysis was also conducted by replacing the \(N(0,1^2)\) priors on the regression coefficients with more concentrated \(N(0,0.5^2)\) priors while retaining the intercept prior.
+
+Models were fitted using the `brms` package in R, which provides an interface for Bayesian regression modeling with Stan (@burkner2017brms). Each model was estimated using four No-U-Turn Sampler (NUTS) chains, with 2,000 iterations per chain, including 1,000 warm-up iterations. The sampler was configured with `adapt_delta = 0.95` and `max_treedepth = 12`, and the random seed was set to 532. NUTS is an adaptive extension of Hamiltonian Monte Carlo that automatically selects simulation trajectory lengths to improve sampling efficiency (@hoffman2014; @gelman2008).
+
+The primary estimands were the standardized predicted risks under usual care and intervention, and their difference:
+
+\[
+RD=P(Y=1\mid T=1)-P(Y=1\mid T=0).
+\]
+
+A negative risk difference indicates a lower predicted risk under intervention. For each posterior draw, predicted probabilities were calculated for every participant twice: first under the intervention assignment and then under usual care. The probabilities were averaged across participants to obtain standardized risks under each assignment. Their difference provided the standardized risk difference, averaging over the observed distribution of baseline covariates and hospitals.
+
+To examine potential treatment-effect heterogeneity, standardized risk differences were also estimated separately for participants with and without CKD and at the 25th, 50th, and 75th percentiles of baseline serum creatinine. The contrast between the risk differences at the 75th and 25th creatinine percentiles was also calculated using the posterior draws. Results are reported as posterior means and 95% equal-tailed credible intervals (CrI), together with the posterior probability that the risk difference was below zero.
+
+The models were compared using Pareto-smoothed importance sampling leave-one-out cross-validation (PSIS-LOO), which estimates out-of-sample predictive accuracy from posterior simulations (@vehtari2017). Expected log predictive density (ELPD) estimates and their standard errors were used to compare model performance. Convergence was assessed using the potential scale reduction factor (\(\hat{R}\)), bulk and tail effective sample sizes, trace plots, and the number of divergent transitions. Pareto-\(k\) diagnostics were examined to assess the reliability of the PSIS-LOO estimates. Posterior predictive checks were also conducted to evaluate whether replicated data from the fitted models could reproduce important features of the observed outcome distribution (@gelman1996; @gabry2019).
+
+```{r model-data}
+model_dat <- dat %>%
+  mutate(
+    age10 = (age - mean(age)) / 10,
+    creat_z = (baseline_creat - mean(baseline_creat)) /
+      sd(baseline_creat),
+    treatment = randomization,
+    ckd = ckd_pmhx,
+    female = femalesex,
+    chf = chf_pmhx,
+    diabetes = dm_pmhx,
+    hypertension = htn_pmhx,
+    cirrhosis = cirrhosis_pmhx
+  ) %>%
+  select(
+    primary_outcome, treatment, ckd, creat_z, age10,
+    age_over_90, female, chf, diabetes, hypertension,
+    cirrhosis, hospital
+  )
+
+stopifnot(nrow(model_dat) == 4003)
+stopifnot(sum(is.na(model_dat)) == 0)
+```
+
+```{r fit-models, cache=TRUE}
+formula_1 <- brms::bf(
+  primary_outcome ~ treatment + ckd + creat_z + age10 +
+    age_over_90 + female + chf + diabetes + hypertension +
+    cirrhosis + hospital
+)
+
+formula_2 <- brms::bf(
+  primary_outcome ~ treatment * ckd + treatment * creat_z +
+    age10 + age_over_90 + female + chf + diabetes +
+    hypertension + cirrhosis + hospital
+)
+
+priors <- c(
+  brms::set_prior("normal(0, 1.5)", class = "Intercept"),
+  brms::set_prior("normal(0, 1)", class = "b")
+)
+
+fit_control <- list(adapt_delta = 0.95, max_treedepth = 12)
+
+# If the saved model files are present, they are reused.
+# Otherwise, the models are fitted from the CSV data.
+if (file.exists("kat_aki_model_1.rds")) {
+  model_1 <- readRDS("kat_aki_model_1.rds")
+} else {
+  model_1 <- brms::brm(
+    formula = formula_1,
+    data = model_dat,
+    family = brms::bernoulli(link = "logit"),
+    prior = priors,
+    chains = 4, iter = 2000, warmup = 1000,
+    seed = 532, control = fit_control,
+    refresh = 0)
+  saveRDS(model_1, "kat_aki_model_1.rds")
+}
+
+if (file.exists("kat_aki_model_2.rds")) {
+  model_2 <- readRDS("kat_aki_model_2.rds")
+} else {
+  model_2 <- brms::brm(
+    formula = formula_2,
+    data = model_dat,
+    family = brms::bernoulli(link = "logit"),
+    prior = priors,
+    chains = 4, iter = 2000, warmup = 1000,
+    seed = 532, control = fit_control,
+    refresh = 0
+  )
+  saveRDS(model_2, "kat_aki_model_2.rds")
+}
+```
+
+# Results and Interpretation
+
+## Overall treatment effect
+
+The observed composite outcome rate was 18.4% in the usual-care group and 19.8% in the intervention group. After adjustment and standardization over the sample covariate distribution, the posterior mean risk was 18.38% (95% credible interval [CrI]: 16.77%–20.02%) under usual care and 19.77% (95% CrI: 18.08%–21.54%) under intervention. The estimated risk difference was 1.40 percentage points (95% CrI: −0.97 to 3.79). The posterior probability that intervention reduced risk was 0.132.
+
+The interval includes both a modest reduction and an increase in risk. Therefore, the analysis provides little posterior support for a lower 14-day composite risk under intervention, but it does not establish that the two risks are equal.
+
+```{r overall-risk-estimates}
+newdata_0 <- model_dat
+newdata_1 <- model_dat
+newdata_0$treatment <- 0
+newdata_1$treatment <- 1
+
+risk_0 <- brms::posterior_epred(model_2, newdata = newdata_0)
+risk_1 <- brms::posterior_epred(model_2, newdata = newdata_1)
+
+mean_risk_0 <- rowMeans(risk_0)
+mean_risk_1 <- rowMeans(risk_1)
+risk_difference <- mean_risk_1 - mean_risk_0
+
+summarize_draws_percent <- function(x) {
+  c(
+    Mean = mean(x) * 100,
+    Lower_95_CI = unname(quantile(x, 0.025)) * 100,
+    Upper_95_CI = unname(quantile(x, 0.975)) * 100
+  )
+}
+
+overall_risk_table <- rbind(
+  "Usual care (%)" = summarize_draws_percent(mean_risk_0),
+  "Intervention (%)" = summarize_draws_percent(mean_risk_1),
+  "Risk difference: intervention minus usual care (percentage points)" =
+    summarize_draws_percent(risk_difference)
+)
+
+knitr::kable(
+  overall_risk_table,
+  digits = 2,
+  caption = "Posterior standardized risks and risk difference"
+)
+
+posterior_probability_lower <- mean(risk_difference < 0)
+```
+
+##  Adjusted Associations
+
+The interaction model presented in table 11 was used to estimate adjusted associations between patient characteristics, hospital, and the composite outcome. Because CKD and baseline creatinine interacted with treatment, their main effects describe associations among participants assigned to usual care. The results show that pre-existing chronic kidney disease (CKD) was associated with lower odds of the composite outcome (OR: 0.574; 95% CrI: 0.435–0.763). This implies that, among otherwise similar patients with average baseline creatinine, those with pre-existing CKD had approximately 42.6% lower estimated odds of experiencing the composite outcome than those without CKD. The credible interval excludes 1, indicating evidence of an association between CKD status and the outcome. The model without interactions produced a similar estimate (OR: 0.625; 95% CrI: 0.509–0.769). 
+
+Baseline serum creatinine, standardized with a mean of 1.31 mg/dL and a standard deviation of 0.61 mg/dL, had an estimated OR of 0.986 (95% CrI: 0.862–1.122) per one-standard-deviation increase. This indicates that, among patients assigned to usual care, a one-standard-deviation increase in baseline creatinine was associated with approximately 1.4% lower estimated odds of experiencing the composite outcome. However, the credible interval includes 1, indicating little evidence of a clear association. In contrast, cirrhosis had an estimated OR of 1.624 (95% CrI: 1.202–2.158). This indicates that patients with cirrhosis had approximately 62.4% higher estimated odds of experiencing the composite outcome than otherwise similar patients without cirrhosis. The credible interval excludes 1, indicating evidence of a positive association between cirrhosis and the composite outcome. The adjusted odds differed across hospitals.
+
+Hospital was included as a fixed effect, with Hospital 1 serving as the reference category. Compared with otherwise similar patients treated at Hospital 1, patients at Hospital 2 had an estimated OR of 1.326 (95% CrI: 1.041–1.686), corresponding to approximately 32.6% higher odds of the composite outcome. Hospital 5 had an estimated OR of 1.805 (95% CrI: 1.342–2.431), corresponding to approximately 80.5% higher odds, while Hospital 6 had an estimated OR of 1.594 (95% CrI: 1.290–1.967), corresponding to approximately 59.4% higher odds. The credible intervals for these three hospitals exclude 1, indicating evidence of differences in adjusted outcome odds compared with Hospital 1. In contrast, the estimates for Hospital 3 (OR: 0.897; 95% CrI: 0.607–1.306) and Hospital 4 (OR: 1.089; 95% CrI: 0.718–1.636) were not clearly distinguishable from Hospital 1, as their credible intervals include 1.
+
+
+## Did the Treatment Effect Differ by CKD or Creatinine?
+
+In the interaction model, the treatment-by-CKD coefficient had a posterior mean of 0.17 (95% CrI: −0.20 to 0.53), while the treatment-by-creatinine coefficient was approximately zero (95% CrI: −0.18 to 0.19). This suggests that the estimated treatment effect was somewhat less favorable among patients with CKD than among those without CKD. Similarly, the estimated treatment effect did not clearly change as baseline creatinine increased. Both credible intervals include 0, providing insufficient statistical evidence that the treatment effect differed according to CKD status or baseline creatinine.
+
+The standardized risk difference was 0.53 percentage points (95% CrI: −2.72 to 3.71) among participants without CKD and 2.62 percentage points (95% CrI: −0.80 to 6.07) among those with CKD. Although the point estimate was larger for participants with CKD, both intervals include zero. The difference between subgroup point estimates alone is not evidence of treatment-effect modification. For patients at the 25th, 50th, and 75th percentiles of baseline creatinine (0.90, 1.18, and 1.57 mg/dL), the standardized risk differences were +1.37, +1.39, and +1.42 percentage points, respectively. These estimates were similar, suggesting that the estimated treatment effect was relatively consistent across the creatinine distribution.
+
+The contrast between the 75th and 25th creatinine percentiles was +0.05 percentage points (95% CrI: −2.95 to +3.04), indicating that the estimated treatment effect at the higher creatinine percentile was only slightly more positive than at the lower percentile. However, the credible interval includes 0, providing little to no statistical evidence that the treatment effect changed across this range. Overall, the results did not provide adequate statistical evidence to support the hypothesis that the effect of the KAT-AKI intervention on the 14-day composite outcome differed according to CKD status or baseline creatinine. The estimates were uncertain and do not establish that the treatment effects were exactly equal across subgroups.
+
+
+
+```{r ckd-effects}
+get_subgroup_effect <- function(data, ckd_value) {
+  subgroup <- data %>% filter(ckd == ckd_value)
+  nd0 <- subgroup
+  nd1 <- subgroup
+  nd0$treatment <- 0
+  nd1$treatment <- 1
+
+  p0 <- brms::posterior_epred(model_2, newdata = nd0)
+  p1 <- brms::posterior_epred(model_2, newdata = nd1)
+  rd <- rowMeans(p1) - rowMeans(p0)
+
+  tibble(
+    CKD_status = ifelse(ckd_value == 1, "CKD present", "CKD absent"),
+    Mean_RD_pp = mean(rd) * 100,
+    Lower_95_CrI_pp = unname(quantile(rd, 0.025)) * 100,
+    Upper_95_CrI_pp = unname(quantile(rd, 0.975)) * 100,
+    Probability_RD_below_0 = mean(rd < 0)
+  )
+}
+
+ckd_effects <- bind_rows(
+  get_subgroup_effect(model_dat, 0),
+  get_subgroup_effect(model_dat, 1)
+)
+
+knitr::kable(
+  ckd_effects,
+  digits = 3,
+  caption = "Posterior standardized treatment risk differences by CKD status"
+)
+```
+
+```{r creatinine-effects}
+creat_original_values <- quantile(
+  model_dat$creat_z * sd(dat$baseline_creat) + mean(dat$baseline_creat),
+  probs = c(0.25, 0.50, 0.75)
+)
+creat_z_values <- quantile(
+  model_dat$creat_z,
+  probs = c(0.25, 0.50, 0.75)
+)
+
+get_creat_effect <- function(z_value, original_value, label) {
+  nd0 <- model_dat
+  nd1 <- model_dat
+  nd0$treatment <- 0
+  nd1$treatment <- 1
+  nd0$creat_z <- as.numeric(z_value)
+  nd1$creat_z <- as.numeric(z_value)
+
+  p0 <- brms::posterior_epred(model_2, newdata = nd0)
+  p1 <- brms::posterior_epred(model_2, newdata = nd1)
+  rd <- rowMeans(p1) - rowMeans(p0)
+
+  list(
+   table = tibble(
+  Percentile = label,
+  `Baseline creatinine` = as.numeric(original_value),
+  `Mean risk difference (pp)` = mean(rd) * 100,
+  `Lower 95% CrI (pp)` = unname(quantile(rd, 0.025)) * 100,
+  `Upper 95% CrI (pp)` = unname(quantile(rd, 0.975)) * 100,
+  `P(risk difference < 0)` = mean(rd < 0)
+    ),
+    draws = rd
+  )
+}
+
+creat_q25 <- get_creat_effect(creat_z_values[1], creat_original_values[1], "25th")
+creat_q50 <- get_creat_effect(creat_z_values[2], creat_original_values[2], "50th")
+creat_q75 <- get_creat_effect(creat_z_values[3], creat_original_values[3], "75th")
+
+creat_effects <- bind_rows(
+  creat_q25$table, creat_q50$table, creat_q75$table
+)
+
+knitr::kable(
+  creat_effects,
+  digits = 3,
+  caption = "Posterior standardized treatment risk differences across baseline creatinine percentiles"
+)
+
+creatinine_difference <- creat_q75$draws - creat_q25$draws
+creatinine_contrast <- tibble(
+  Contrast = "75th vs 25th percentile",
+  `Mean change (pp)` = mean(creatinine_difference) * 100,
+  `Lower 95% CrI (pp)` = unname(quantile(creatinine_difference, 0.025)) * 100,
+  `Upper 95% CrI (pp)` = unname(quantile(creatinine_difference, 0.975)) * 100,
+  `P(change < 0)` = mean(creatinine_difference < 0),
+  `P(change > 0)` = mean(creatinine_difference > 0)
+)
+
+knitr::kable(
+  creatinine_contrast,
+  digits = 3,
+  caption = "Posterior contrast in risk difference between the 75th and 25th creatinine percentiles"
+)
+```
+
+Figure 1 summarizes the overall and subgroup estimates on the absolute-risk scale. The intervals cross zero, emphasizing the uncertainty in the direction and magnitude of the treatment differences.
+
+```{r primary-effects-forest, fig.cap="Posterior standardized risk differences for the overall population, CKD subgroups, and selected baseline creatinine percentiles. Points show posterior means and horizontal lines show 95% credible intervals."}
+forest_effects <- bind_rows(
+  tibble(
+    Estimate = "Overall population",
+    Mean = mean(risk_difference) * 100,
+    Lower = unname(quantile(risk_difference, 0.025)) * 100,
+    Upper = unname(quantile(risk_difference, 0.975)) * 100
+  ),
+  ckd_effects %>% transmute(
+    Estimate = CKD_status,
+    Mean = Mean_RD_pp,
+    Lower = Lower_95_CrI_pp,
+    Upper = Upper_95_CrI_pp
+  ),
+  creat_effects %>% transmute(
+    Estimate = paste0("Creatinine: ", Percentile, " percentile"),
+    Mean = `Mean risk difference (pp)`,
+    Lower = `Lower 95% CrI (pp)`,
+    Upper = `Upper 95% CrI (pp)`
+  )
+) %>%
+  mutate(Estimate = factor(Estimate, levels = rev(Estimate)))
+
+ggplot(forest_effects, aes(x = Mean, y = Estimate)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey45") +
+  geom_errorbarh(aes(xmin = Lower, xmax = Upper), height = 0.18) +
+  geom_point(size = 2.5) +
+  labs(
+    x = "Risk difference (percentage points; intervention minus usual care)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+## Model Comparison and Sensitivity Analysis
+
+PSIS-LOO showed no meaningful predictive advantage for the interaction model. The common-effect model had an ELPD\(_{LOO}\) of −1927.3 (SE 36.4), compared with −1928.7 (SE 36.4) for the interaction model. The added interactions therefore did not improve predictive performance, although Model 2 was retained for the prespecified subgroup estimates.
+
+The skeptical-prior sensitivity analysis gave nearly identical overall estimates because the risk difference was 1.40 percentage points under the primary prior and 1.38 percentage points under the more concentrated prior. This similarity suggests that the overall result was not materially sensitive to this prior change.
+
+```{r loo-comparison, cache=TRUE}
+loo_1 <- loo::loo(model_1)
+loo_2 <- loo::loo(model_2)
+
+loo_table <- tibble(
+  Model = c("Common-effect Model 1", "Interaction Model 2"),
+  ELPD_LOO = c(loo_1$estimates["elpd_loo", "Estimate"],
+               loo_2$estimates["elpd_loo", "Estimate"]),
+  SE = c(loo_1$estimates["elpd_loo", "SE"],
+         loo_2$estimates["elpd_loo", "SE"]),
+  LOOIC = c(loo_1$estimates["looic", "Estimate"],
+            loo_2$estimates["looic", "Estimate"])
+)
+
+knitr::kable(loo_table, digits = 1, caption = "PSIS-LOO model comparison")
+```
+
+```{r fit-sensitivity, cache=TRUE}
+skeptical_priors <- c(
+  brms::set_prior("normal(0, 1.5)", class = "Intercept"),
+  brms::set_prior("normal(0, 0.5)", class = "b")
+)
+
+if (file.exists("kat_aki_model_2_skeptical.rds")) {
+  model_2_skeptical <- readRDS("kat_aki_model_2_skeptical.rds")
+} else {
+  model_2_skeptical <- brms::brm(
+    formula = formula_2,
+    data = model_dat,
+    family = brms::bernoulli(link = "logit"),
+    prior = skeptical_priors,
+    chains = 4, iter = 2000, warmup = 1000,
+    seed = 532, control = fit_control,
+    refresh = 0
+  )
+  saveRDS(model_2_skeptical, "kat_aki_model_2_skeptical.rds")
+}
+
+risk_0_sens <- brms::posterior_epred(
+  model_2_skeptical, newdata = newdata_0
+)
+risk_1_sens <- brms::posterior_epred(
+  model_2_skeptical, newdata = newdata_1
+)
+
+mean_risk_0_sens <- rowMeans(risk_0_sens)
+mean_risk_1_sens <- rowMeans(risk_1_sens)
+risk_difference_sens <- mean_risk_1_sens - mean_risk_0_sens
+
+summarize_percent <- function(x) {
+  c(
+    Mean = mean(x) * 100,
+    Lower = unname(quantile(x, 0.025)) * 100,
+    Upper = unname(quantile(x, 0.975)) * 100
+  )
+}
+
+sensitivity_table <- rbind(
+  "Primary: usual care risk (%)" = summarize_percent(mean_risk_0),
+  "Skeptical prior: usual care risk (%)" = summarize_percent(mean_risk_0_sens),
+  "Primary: intervention risk (%)" = summarize_percent(mean_risk_1),
+  "Skeptical prior: intervention risk (%)" = summarize_percent(mean_risk_1_sens),
+  "Primary: risk difference (pp)" = summarize_percent(risk_difference),
+  "Skeptical prior: risk difference (pp)" =
+    summarize_percent(risk_difference_sens)
+)
+
+knitr::kable(
+  sensitivity_table,
+  digits = 2,
+  caption = "Comparison of primary and skeptical-prior posterior estimates"
+)
+```
+
+# Discussion and Conclusion
+
+The results suggest that the KAT intervention did not clearly reduce the risk of the 14-day composite outcome compared with usual care. The estimated risk difference was 1.40 percentage points (95% CrI: −0.97 to 3.79), with only a 0.132 probability that the intervention reduced risk.
+
+The results also showed no clear evidence that the intervention worked differently for patients with and without CKD or across different baseline creatinine levels. Although the estimated risk difference was higher among patients with CKD, there was considerable uncertainty in the estimates. The results do not mean that treatment effects are necessarily the same for all patients. The interaction model did not predict outcomes better than the common-effect model based on PSIS-LOO. However, it was kept to explore the planned subgroup differences. The sensitivity analysis also showed that the main findings remained similar under a different prior specification.
+
+An important strength of this analysis is that it uses data from a randomized clinical trial and applies Bayesian methods to show the uncertainty in the results. However, the analysis was limited by the available dataset, the use of a composite outcome combining different clinical events, and the examination of only two potential effect modifiers. The six hospitals included may also limit how widely the findings can be applied. Future research could examine other patient characteristics, study the individual components of the outcome, and evaluate the intervention in more hospitals and healthcare settings. In conclusion, this analysis found no clear evidence that the KAT intervention reduced the risk of the composite outcome or that its effect varied by CKD status or baseline creatinine. More research is needed to understand whether certain groups of patients may benefit more from this type of intervention.
+
+
+\newpage
+# References
+
+::: {#refs}
+:::
+
+\newpage
+# Appendix
+
+
+## Descriptive Plots
+
+```{r appendix-outcome-distribution, fig.cap="Observed distribution of the 14-day composite clinical outcome."}
+ggplot(dat, aes(x = factor(primary_outcome), fill = factor(primary_outcome))) +
+  geom_bar() +
+  scale_fill_manual(values = c("0" = "steelblue", "1" = "tomato")) +
+  scale_x_discrete(labels = c("0" = "No event", "1" = "Composite event")) +
+  labs(x = NULL, y = "Number of participants") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none")
+```
+
+
+```{r appendix-crude-rates, fig.cap="Unadjusted composite outcome proportions by randomized group."}
+crude_rates <- dat %>%
+  group_by(randomization) %>%
+  summarise(
+    Participants = n(),
+    Events = sum(primary_outcome == 1),
+    Event_rate = mean(primary_outcome == 1),
+    .groups = "drop"
+  ) %>%
+  mutate(Event_percentage = 100 * Event_rate)
+
+knitr::kable(
+  crude_rates,
+  digits = 2,
+  caption = "Unadjusted 14-day composite outcome rates by treatment group"
+)
+
+
+ggplot(crude_rates, aes(x = factor(randomization), y = Event_rate,
+                        fill = factor(randomization))) +
+  geom_col(width = 0.65) +
+  scale_fill_manual(values = c("0" = "steelblue", "1" = "tomato")) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_x_discrete(labels = c("0" = "Usual care", "1" = "Intervention")) +
+  labs(x = NULL, y = "Observed event proportion") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none")
+```
+
+## MCMC Diagnostics
+
+```{r appendix-convergence}
+summarize_model <- function(fit, model_label) {
+  posterior::summarise_draws(
+    posterior::as_draws_array(fit),
+    "mean", "sd", "rhat", "ess_bulk", "ess_tail"
+  ) %>%
+    as_tibble() %>%
+    mutate(Model = model_label, .before = 1)
+}
+diag_table <- bind_rows(
+  summarize_model(model_1, "Common-effect model"),
+  summarize_model(model_2, "Interaction model")
+)
+diag_table %>%
+  filter(grepl("^b_", variable)) %>%
+  knitr::kable(digits = 2, caption = "MCMC convergence and effective sample size summaries")
+```
+
+```{r appendix-divergences}
+count_divergences <- function(fit) {
+  np <- brms::nuts_params(fit)
+  sum(np$Value[np$Parameter == "divergent__"])
+}
+tibble(
+  Model = c("Common-effect model", "Interaction model"),
+  Divergent_transitions = c(count_divergences(model_1), count_divergences(model_2))
+) %>%
+  knitr::kable(caption = "Number of divergent transitions")
+```
+
+## Trace plots and Posterior Predictive Checks
+
+```{r appendix-trace-model1, fig.cap="Trace plots for selected parameters in the common-effect model."}
+bayesplot::mcmc_trace(
+  posterior::as_draws_array(model_1),
+  pars = c("b_treatment", "b_ckd", "b_creat_z")
+)
+```
+
+```{r appendix-trace-model2, fig.cap="Trace plots for treatment and interaction parameters in the interaction model."}
+bayesplot::mcmc_trace(
+  posterior::as_draws_array(model_2),
+  pars = c("b_treatment", "b_treatment:ckd", "b_treatment:creat_z")
+)
+```
+
+```{r appendix-ppc-model1, fig.cap="Posterior predictive check for the common-effect model."}
+bayesplot::pp_check(model_1, type = "bars")
+```
+
+```{r appendix-ppc-model2, fig.cap="Posterior predictive check for the interaction model."}
+bayesplot::pp_check(model_2, type = "bars")
+```
+
+
+```{r appendix-ppc-mean, fig.cap="Posterior predictive check for the mean outcome for the interaction model."}
+bayesplot::pp_check(model_2, type = "stat", stat = "mean")
+```
+
+## Posterior distribution of the overall risk difference
+
+```{r risk-difference-figure, fig.cap="Posterior distribution of the standardized risk difference (intervention group minus usual care). The vertical line marks no difference."}
+risk_difference_df <- tibble(Risk_Difference = risk_difference)
+ggplot(risk_difference_df, aes(x = Risk_Difference)) +
+  geom_density(fill = "blue", color = "red") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(
+    x = "Risk difference (intervention minus usual care)",
+    y = "Posterior density"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Full coefficient summaries and PSIS-LOO diagnostics
+
+```{r appendix-coefficients}
+
+coef_table <- function(fit, model_name) {
+  as.data.frame(brms::fixef(fit, probs = c(0.025, 0.975))) %>%
+    tibble::rownames_to_column("Parameter") %>%
+    dplyr::rename(
+      Beta = Estimate,
+      SD = Est.Error,
+      Lower_95_CrI = Q2.5,
+      Upper_95_CrI = Q97.5
+    ) %>%
+    dplyr::mutate(
+      OR = exp(Beta),
+      Lower_OR_95_CrI = exp(Lower_95_CrI),
+      Upper_OR_95_CrI = exp(Upper_95_CrI),
+      Model = model_name
+    ) %>%
+    dplyr::select(
+      Parameter,
+      OR,
+      Lower_OR_95_CrI,
+      Upper_OR_95_CrI,
+      Beta,
+      SD,
+      Lower_95_CrI,
+      Upper_95_CrI,
+      Model
+    )
+}
+
+dplyr::bind_rows(
+  coef_table(model_1, "Common-effect model"),
+  coef_table(model_2, "Interaction model")
+) %>%
+  knitr::kable(
+    digits = 3,
+    col.names = c(
+      "Parameter",
+      "OR",
+      "Lower 95% CrI (OR)",
+      "Upper 95% CrI (OR)",
+      "Beta",
+      "SD",
+      "Lower 95% CrI (log-odds)",
+      "Upper 95% CrI (log-odds)",
+      "Model"
+    ),
+    caption = "Posterior summaries of regression parameters, odds ratios, and credible intervals"
+  )
+```
+
+
+
+```{r appendix-loo-diagnostics}
+loo::pareto_k_table(loo_1)
+loo::pareto_k_table(loo_2)
+```
+
+
+
